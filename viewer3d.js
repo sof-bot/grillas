@@ -69,7 +69,7 @@
     <canvas class="v3d-gl" tabindex="0"></canvas>
     <div class="v3d-top">
       <button id="v3d-close">← Volver al lienzo 2D</button>
-      <div class="v3d-title">Vista 3D</div>
+      <div class="v3d-title">Vista 3D · v5</div>
     </div>
     <div class="v3d-panel" id="v3d-panel"></div>
     <div class="v3d-hint">Clic izq: orbitar · Clic der / Shift: desplazar · Rueda: zoom · Clic en pantalla: seleccionar · W mover · E rotar · F encuadrar</div>`;
@@ -174,14 +174,34 @@
     box(0.30, 0.05, 0.38, 0x14141a, 0, SH + 0.88, 0.15, 0x9a9aaa);
     scene.add(stageGroup);
 
-    // DJ de 1,70 m (de pie detrás de la mesa)
+    // DJ de 1,70 m (de pie detrás de la mesa, mirando al público; manos sobre la mesa)
     djGroup = new THREE.Group();
-    const pm = new THREE.MeshBasicMaterial({ color: 0x70707c });
-    const legs = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.13, 0.82, 14), pm); legs.position.y = 0.41;
-    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.16, 0.6, 14), pm); torso.position.y = 0.82 + 0.3;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.1, 18, 12), pm); head.position.y = 1.42 + 0.1 + 0.18; // cima = 1,70 m
-    head.position.y = 1.60;
-    djGroup.add(legs, torso, head);
+    const skin = new THREE.MeshBasicMaterial({ color: 0xb8b8c4 });
+    const cloth = new THREE.MeshBasicMaterial({ color: 0x4a4a58 });
+    const dark = new THREE.MeshBasicMaterial({ color: 0x1c1c24 });
+    const V3 = THREE.Vector3;
+    const limb = (p1, p2, r, mat) => {
+      const a = new V3(...p1), b = new V3(...p2), d = b.clone().sub(a), len = d.length();
+      const m = new THREE.Mesh(new THREE.CapsuleGeometry(r, Math.max(0.001, len - 2 * r), 4, 12), mat);
+      m.position.copy(a).addScaledVector(d, 0.5);
+      m.quaternion.setFromUnitVectors(new V3(0, 1, 0), d.normalize());
+      djGroup.add(m);
+      return m;
+    };
+    limb([-0.09, 0.08, 0], [-0.09, 0.86, 0], 0.075, cloth);       // pierna izq.
+    limb([0.09, 0.08, 0], [0.09, 0.86, 0], 0.075, cloth);         // pierna der.
+    const torso = limb([0, 0.9, 0], [0, 1.38, 0], 0.17, cloth);   // torso
+    torso.scale.set(1.15, 1, 0.7);
+    limb([-0.2, 1.37, 0], [-0.24, 1.12, 0.12], 0.05, cloth);      // brazos: hombro → codo → mano en la mesa
+    limb([-0.24, 1.12, 0.12], [-0.2, 0.9, 0.4], 0.042, skin);
+    limb([0.2, 1.37, 0], [0.24, 1.12, 0.12], 0.05, cloth);
+    limb([0.24, 1.12, 0.12], [0.2, 0.9, 0.4], 0.042, skin);
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.1, 12), skin); neck.position.set(0, 1.5, 0);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.105, 20, 14), skin); head.position.set(0, 1.595, 0);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.115, 0.012, 8, 24, Math.PI), dark); band.position.set(0, 1.6, 0); band.rotation.set(0, 0, 0);
+    const earL = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.03, 12), dark); earL.rotation.z = Math.PI / 2; earL.position.set(-0.115, 1.6, 0);
+    const earR = earL.clone(); earR.position.x = 0.115;
+    djGroup.add(neck, head, band, earL, earR);
     scene.add(djGroup);
   }
 
@@ -199,7 +219,8 @@
   /** Rol inicial de cada pantalla: "wall" = pared trasera detrás del DJ; "ceiling" = techo. */
   function roleOf(s) {
     if (s.role3d === "wall" || s.role3d === "ceiling") return s.role3d;
-    return /central|fondo|trasera|back/i.test(`${s.location || ""} ${s.label || ""} ${s.id || ""}`) ? "wall" : "ceiling";
+    // solo por la etiqueta (la "ubicación" puede ser "Central" en todas las pantallas)
+    return /central|fondo|trasera|back/i.test(String(s.label || "")) ? "wall" : "ceiling";
   }
 
   /**
@@ -296,7 +317,7 @@
     const maxTex = Math.min(4096, renderer.capabilities.maxTextureSize || 4096);
 
     screens.forEach((s) => {
-      const W = s.widthM, H = s.heightM, T = 0.08;
+      const W = s.widthM, H = s.heightM, T = 0.03;
       const group = new THREE.Group();
       group.rotation.order = "YXZ";
 
