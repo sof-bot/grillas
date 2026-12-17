@@ -246,6 +246,17 @@
     return out;
   }
 
+  /** Firma de los datos 3D guardados en las pantallas (para detectar cambios externos, como deshacer/rehacer). */
+  function offsSig() {
+    return visibleScreens().map((s) => JSON.stringify([s.view3d || null, s.role3d || null])).join(";");
+  }
+  function refsChanged() {
+    const list = visibleScreens();
+    if (!V.refs || V.refs.length !== list.length) return true;
+    for (let i = 0; i < list.length; i++) if (V.refs[i] !== list[i]) return true;
+    return false;
+  }
+
   function disposeItem(it) {
     scene.remove(it.group);
     it.group.traverse((o) => {
@@ -327,6 +338,8 @@
     });
 
     V.sig = signature();
+    V.refs = screens.slice();
+    V.offSig = offsSig();
     V.dirty = true;
     applyEnvFlags();
     placeStage();
@@ -391,6 +404,7 @@
       dx: f2(g.position.x - it.auto.x), dy: f2(g.position.y - it.auto.y), dz: f2(g.position.z - it.auto.z),
       rot: [Math.round(deg(g.rotation.x) * 10) / 10, Math.round(deg(g.rotation.y) * 10) / 10, Math.round(deg(g.rotation.z) * 10) / 10]
     };
+    V.offSig = offsSig();
   }
 
   function onGizmoChange() {
@@ -443,6 +457,8 @@
       <div class="btns" style="margin-top:6px"><button data-a="floor">Apoyar en piso</button><button data-a="reset-one">Restaurar</button></div>`
       : `<div class="v3d-none">Hacé clic en una pantalla para moverla o rotarla.</div>`;
     panel.innerHTML = `
+      <h4>Historial</h4>
+      <div class="btns"><button data-a="undo">↶ Deshacer (Ctrl+Z)</button><button data-a="redo">Rehacer (Ctrl+Y) ↷</button></div>
       <h4>Herramienta</h4>
       <div class="btns"><button data-a="tool-translate" class="${V.tool === "translate" ? "on" : ""}">Mover (W)</button><button data-a="tool-rotate" class="${V.tool === "rotate" ? "on" : ""}">Rotar (E)</button></div>
       <label class="chk"><input type="checkbox" data-c="snap" ${c.snap ? "checked" : ""}> Ajuste por pasos</label>
@@ -505,6 +521,8 @@
     const a = e.target.dataset && e.target.dataset.a;
     if (!a) return;
     const it = V.items.get(V.selId);
+    if (a === "undo") { LED.HistoryEngine.undo(); return; }
+    if (a === "redo") { LED.HistoryEngine.redo(); return; }
     if (a === "tool-translate" || a === "tool-rotate") { setTool(a.slice(5)); }
     else if (a === "floor" && it) {
       const box = new THREE.Box3().setFromObject(it.back);
@@ -608,7 +626,7 @@
 
     // sincronización con el editor 2D
     const sig = signature();
-    if (sig !== V.sig) rebuild();
+    if (!V.dragging && (sig !== V.sig || refsChanged() || offsSig() !== V.offSig)) rebuild();
     const sel2d = state.selectedScreenId;
     if (sel2d !== V.selId && sel2d !== V.lastSel2d) { V.lastSel2d = sel2d; if (V.items.has(sel2d)) select(sel2d, true); }
     V.lastSel2d = sel2d;
