@@ -1,0 +1,670 @@
+/* ===========================================================================
+ * Vista 3D — simulador de pantallas en el espacio (estilo visor de Blender)
+ * Requiere: three.js (r147), OrbitControls y TransformControls (UMD) + window.LED (expuesto por app.js)
+ *  - Las pantallas se ven con su textura real (la misma imagen del mapping, animada incluida).
+ *  - Se sincroniza en vivo con el editor 2D (posición, tamaño, colores, animación…).
+ *  - Mover / rotar con gizmos. Los desplazamientos 3D se guardan por pantalla (screen.view3d) y en el JSON.
+ * =========================================================================== */
+(function () {
+  "use strict";
+  if (!window.THREE) { console.warn("Vista 3D: three.js no se cargó (¿sin internet?)."); return; }
+  if (window.LED) boot(); else window.addEventListener("led-ready", boot, { once: true });
+
+  function boot() {
+  const THREE = window.THREE;
+  const LED = window.LED;
+  const state = LED.state;
+
+  const DEF = { grid: true, stage: true, dj: true, labels: true, snap: false, moveStep: 0.1, rotStep: 15, ceilH: 4.5 };
+  const STAGE = { w: 5, d: 3, h: 0.8, overhang: 1.5 };
+  const deg = (r) => r * 180 / Math.PI;
+  const rad = (d) => d * Math.PI / 180;
+  const f2 = (n) => (Math.round(n * 100) / 100);
+
+  /* ------------------------------ estilos ------------------------------ */
+  const css = document.createElement("style");
+  css.textContent = `
+    #btn-view3d{cursor:pointer;border:1px solid #3a3a46;background:#16161c;color:#e8e8ee;font:inherit;font-weight:600;}
+    #btn-view3d:hover{background:#22222b;}
+    #v3d{position:absolute;inset:0;z-index:40;background:#000;display:none;}
+    #v3d.open{display:block;}
+    #v3d canvas.v3d-gl{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none;}
+    #v3d .v3d-panel{position:absolute;top:10px;right:10px;width:262px;max-height:calc(100% - 20px);overflow:auto;
+      background:rgba(14,14,18,.92);border:1px solid #2c2c36;border-radius:8px;padding:10px 12px;color:#d8d8e0;font-size:12px;}
+    #v3d h4{margin:10px 0 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8a8a98;font-weight:600;}
+    #v3d h4:first-child{margin-top:0;}
+    #v3d .row{display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap;}
+    #v3d .row label{flex:0 0 auto;color:#a8a8b6;}
+    #v3d .row.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;}
+    #v3d .row.grid3 span{display:block;color:#8a8a98;font-size:10px;margin-bottom:2px;}
+    #v3d input[type=number]{width:100%;min-width:0;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px 5px;font:inherit;}
+    #v3d button{background:#1b1b23;color:#e6e6ee;border:1px solid #33333f;border-radius:5px;padding:5px 8px;font:inherit;cursor:pointer;}
+    #v3d button:hover{background:#262631;}
+    #v3d button.on{background:#2f4fd8;border-color:#4a6bff;}
+    #v3d .btns{display:flex;gap:6px;flex-wrap:wrap;}
+    #v3d .chk{display:flex;gap:6px;align-items:center;cursor:pointer;margin:4px 0;}
+    #v3d .v3d-top{position:absolute;top:10px;left:10px;display:flex;gap:8px;align-items:center;}
+    #v3d .v3d-title{background:rgba(14,14,18,.92);border:1px solid #2c2c36;border-radius:8px;padding:6px 10px;color:#e8e8ee;font-size:12px;font-weight:600;}
+    #v3d .v3d-hint{position:absolute;left:10px;bottom:10px;color:#777789;font-size:11px;background:rgba(14,14,18,.7);padding:4px 8px;border-radius:6px;}
+    #v3d .v3d-sel{color:#ffb000;font-weight:600;margin-bottom:4px;}
+    #v3d .v3d-none{color:#777789;}
+  `;
+  document.head.appendChild(css);
+
+  /* ------------------------------ DOM ------------------------------ */
+  const viewport = document.getElementById("canvas-viewport");
+  const hudTop = viewport && viewport.querySelector(".viewport-hud-top");
+  if (!viewport) return;
+
+  const btn = document.createElement("button");
+  btn.id = "btn-view3d";
+  btn.className = "hud-pill";
+  btn.textContent = "Vista 3D";
+  btn.title = "Simulador 3D de las pantallas (V)";
+  (hudTop || viewport).appendChild(btn);
+
+  const root = document.createElement("div");
+  root.id = "v3d";
+  root.innerHTML = `
+    <canvas class="v3d-gl" tabindex="0"></canvas>
+    <div class="v3d-top">
+      <button id="v3d-close">← Volver al lienzo 2D</button>
+      <div class="v3d-title">Vista 3D</div>
+    </div>
+    <div class="v3d-panel" id="v3d-panel"></div>
+    <div class="v3d-hint">Clic izq: orbitar · Clic der / Shift: desplazar · Rueda: zoom · Clic en pantalla: seleccionar · W mover · E rotar · F encuadrar</div>`;
+  if (getComputedStyle(viewport).position === "static") viewport.style.position = "relative";
+  viewport.appendChild(root);
+  const glCanvas = root.querySelector("canvas.v3d-gl");
+  const panel = root.querySelector("#v3d-panel");
+
+  /* ------------------------------ three ------------------------------ */
+  let renderer, scene, camera, orbit, transform, gridGroup, stageGroup, djGroup;
+  let inited = false;
+
+  const V = {
+    isOpen: false,
+    dirty: true,
+    sig: "",
+    items: new Map(), // id -> { group, mesh, outline, label, tex, cv, ctx, tw, th, auto }
+    full: null,
+    fullCtx: null,
+    selId: null,
+    tool: "translate",
+    lastFrame: 0,
+    raf: 0
+  };
+
+  const cfg = () => {
+    if (!state.settings.view3d) state.settings.view3d = { ...DEF };
+    return { ...DEF, ...state.settings.view3d };
+  };
+  const setCfg = (patch) => {
+    state.settings.view3d = { ...cfg(), ...patch };
+    LED.Persistence.saveAuto();
+  };
+
+  function init() {
+    if (inited) return;
+    inited = true;
+    renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, preserveDrawingBuffer: false });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.setClearColor(0x000000, 1);
+
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(45, 1, 0.05, 500);
+    camera.position.set(6, 3.5, 9);
+
+    orbit = new THREE.OrbitControls(camera, glCanvas);
+    orbit.enableDamping = false;
+    orbit.target.set(0, 1.5, 0);
+    orbit.screenSpacePanning = true;
+    orbit.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
+    orbit.addEventListener("change", () => { V.needsDraw = true; });
+
+    transform = new THREE.TransformControls(camera, glCanvas);
+    transform.setSpace("local");
+    transform.addEventListener("dragging-changed", (e) => { orbit.enabled = !e.value; V.dragging = e.value; if (!e.value) onGizmoEnd(); });
+    transform.addEventListener("objectChange", onGizmoChange);
+    scene.add(transform);
+
+    buildEnvironment();
+    bindPointer();
+    new ResizeObserver(resize).observe(root);
+    resize();
+  }
+
+  /* ------------------------------ entorno ------------------------------ */
+  function buildEnvironment() {
+    gridGroup = new THREE.Group();
+    const minor = new THREE.GridHelper(60, 60, 0x4a4a4a, 0x2a2a2a);
+    const major = new THREE.GridHelper(60, 12, 0x5a5a5a, 0x5a5a5a);
+    major.position.y = 0.0005;
+    [minor, major].forEach((g) => { g.material.transparent = true; g.material.opacity = 0.9; });
+    // ejes estilo Blender: X rojo, Z azul
+    const axis = (a, b, color) => {
+      const geo = new THREE.BufferGeometry().setFromPoints([a, b]);
+      return new THREE.Line(geo, new THREE.LineBasicMaterial({ color }));
+    };
+    const ax = axis(new THREE.Vector3(-30, 0.002, 0), new THREE.Vector3(30, 0.002, 0), 0xb04050);
+    const az = axis(new THREE.Vector3(0, 0.002, -30), new THREE.Vector3(0, 0.002, 30), 0x4070c0);
+    gridGroup.add(minor, major, ax, az);
+    scene.add(gridGroup);
+
+    // Escenario + cabina de DJ (frente hacia +Z, donde está el público)
+    stageGroup = new THREE.Group();
+    const box = (w, h, d, color, x, y, z, edge) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshBasicMaterial({ color }));
+      m.position.set(x, y, z);
+      stageGroup.add(m);
+      if (edge) {
+        const e = new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({ color: edge }));
+        e.position.copy(m.position);
+        stageGroup.add(e);
+      }
+      return m;
+    };
+    const SW = 5, SD = 3, SH = 0.8;                       // escenario 5 × 3 m, 0,80 m de alto
+    box(SW, SH, SD, 0x202026, 0, SH / 2, 0, 0x5a5a66);
+    box(1.9, 0.8, 0.8, 0x2c2c34, 0, SH + 0.4, 0.15, 0x6a6a78);   // mesa de DJ (0,80 m)
+    box(1.9, 0.06, 0.8, 0x3a3a46, 0, SH + 0.83, 0.15, 0x8a8a98); // tapa
+    box(0.55, 0.05, 0.4, 0x14141a, -0.45, SH + 0.88, 0.15, 0x9a9aaa); // equipos
+    box(0.55, 0.05, 0.4, 0x14141a, 0.45, SH + 0.88, 0.15, 0x9a9aaa);
+    box(0.30, 0.05, 0.38, 0x14141a, 0, SH + 0.88, 0.15, 0x9a9aaa);
+    scene.add(stageGroup);
+
+    // DJ de 1,70 m (de pie detrás de la mesa)
+    djGroup = new THREE.Group();
+    const pm = new THREE.MeshBasicMaterial({ color: 0x70707c });
+    const legs = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.13, 0.82, 14), pm); legs.position.y = 0.41;
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.16, 0.6, 14), pm); torso.position.y = 0.82 + 0.3;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.1, 18, 12), pm); head.position.y = 1.42 + 0.1 + 0.18; // cima = 1,70 m
+    head.position.y = 1.60;
+    djGroup.add(legs, torso, head);
+    scene.add(djGroup);
+  }
+
+  /* ------------------------------ pantallas ------------------------------ */
+  const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+
+  function visibleScreens() {
+    return state.screens.filter((s) => s.visible !== false && s.widthPx > 0 && s.heightPx > 0 && s.widthM > 0 && s.heightM > 0);
+  }
+
+  function signature() {
+    return visibleScreens().map((s) => [s.id, s.x, s.y, s.widthPx, s.heightPx, s.widthM, s.heightM, s.label, s.location, s.role3d || ""].join("|")).join(";");
+  }
+
+  /** Rol inicial de cada pantalla: "wall" = pared trasera detrás del DJ; "ceiling" = techo. */
+  function roleOf(s) {
+    if (s.role3d === "wall" || s.role3d === "ceiling") return s.role3d;
+    return /central|fondo|trasera|back/i.test(`${s.location || ""} ${s.label || ""} ${s.id || ""}`) ? "wall" : "ceiling";
+  }
+
+  /**
+   * Disposición inicial a partir del lienzo 2D (metros según el pitch):
+   *  - techo: planta (x→X, y→Z) a la altura ceilH, mirando hacia abajo.
+   *  - pared: vertical, sobre el escenario, detrás del DJ y de cara al público.
+   */
+  function computeAuto(screens) {
+    const c = cfg();
+    const out = { k: 0.001, pos: new Map(), rot: new Map(), frontZ: 0 };
+    if (!screens.length) return out;
+    const ks = screens.map((s) => s.widthM / s.widthPx).sort((a, b) => a - b);
+    const k = ks[Math.floor(ks.length / 2)];
+    out.k = k;
+    const ceil = screens.filter((s) => roleOf(s) === "ceiling");
+    const wall = screens.filter((s) => roleOf(s) === "wall");
+    const bbox = (arr) => {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      arr.forEach((s) => { minX = Math.min(minX, s.x); maxX = Math.max(maxX, s.x + s.widthPx); minY = Math.min(minY, s.y); maxY = Math.max(maxY, s.y + s.heightPx); });
+      return { cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, maxY };
+    };
+    // techo
+    let zBack = -2;
+    if (ceil.length) {
+      const B = bbox(ceil);
+      zBack = Infinity;
+      ceil.forEach((s) => {
+        const z = (B.cy - (s.y + s.heightPx / 2)) * k;
+        out.pos.set(s.id, new THREE.Vector3((s.x + s.widthPx / 2 - B.cx) * k, c.ceilH, z));
+        out.rot.set(s.id, [90, 0, 0]);
+        zBack = Math.min(zBack, z - s.heightM / 2);
+      });
+    }
+    // el escenario entra bajo el techo; la pared va al fondo del escenario
+    out.frontZ = zBack + STAGE.overhang;
+    const wallZ = out.frontZ - STAGE.d + 0.15;
+    if (wall.length) {
+      const B = bbox(wall);
+      wall.forEach((s) => {
+        out.pos.set(s.id, new THREE.Vector3((s.x + s.widthPx / 2 - B.cx) * k, STAGE.h + 0.1 + (B.maxY - (s.y + s.heightPx / 2)) * k, wallZ));
+        out.rot.set(s.id, [0, 0, 0]);
+      });
+    }
+    return out;
+  }
+
+  function disposeItem(it) {
+    scene.remove(it.group);
+    it.group.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
+    });
+  }
+
+  function makeLabel(text) {
+    const c = document.createElement("canvas");
+    c.width = 512; c.height = 96;
+    const x = c.getContext("2d");
+    x.font = "600 44px Inter, Arial, sans-serif";
+    x.textAlign = "center"; x.textBaseline = "middle";
+    x.fillStyle = "rgba(0,0,0,.55)";
+    const w = Math.min(500, x.measureText(text).width + 40);
+    x.fillRect((512 - w) / 2, 14, w, 68);
+    x.fillStyle = "#e8e8ee";
+    x.fillText(text, 256, 49);
+    const t = new THREE.CanvasTexture(c);
+    t.encoding = THREE.sRGBEncoding;
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, depthTest: false, transparent: true }));
+    sp.renderOrder = 10;
+    sp.scale.set(1.3, 1.3 * 96 / 512, 1);
+    return sp;
+  }
+
+  function rebuild() {
+    const keepSel = V.selId;
+    transform.detach();
+    V.items.forEach(disposeItem);
+    V.items.clear();
+
+    const screens = visibleScreens();
+    const { pos, rot: autoRotMap, frontZ } = computeAuto(screens);
+    V.stageFrontZ = frontZ;
+    const maxTex = Math.min(4096, renderer.capabilities.maxTextureSize || 4096);
+
+    screens.forEach((s) => {
+      const W = s.widthM, H = s.heightM, T = 0.08;
+      const group = new THREE.Group();
+      group.rotation.order = "YXZ";
+
+      const sc = Math.min(1, maxTex / Math.max(s.widthPx, s.heightPx));
+      const tw = Math.max(1, Math.round(s.widthPx * sc)), th = Math.max(1, Math.round(s.heightPx * sc));
+      const cv = document.createElement("canvas");
+      cv.width = tw; cv.height = th;
+      const tex = new THREE.CanvasTexture(cv);
+      tex.encoding = THREE.sRGBEncoding;
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.anisotropy = 4;
+
+      const face = new THREE.Mesh(new THREE.PlaneGeometry(W, H), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }));
+      face.position.z = T / 2 + 0.001;
+      const back = new THREE.Mesh(new THREE.BoxGeometry(W, H, T), new THREE.MeshBasicMaterial({ color: 0x15151a }));
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(W + 0.02, H + 0.02, T + 0.02)),
+        new THREE.LineBasicMaterial({ color: 0xffb000 }));
+      edges.visible = false;
+      const label = makeLabel(`${s.label || ""} ${s.location ? "· " + s.location : ""}`.trim() || "Pantalla");
+      label.position.set(0, H / 2 + 0.16, 0);
+
+      group.add(back, face, edges, label);
+      group.userData.id = s.id;
+      group.name = `Pantalla_${(s.label || s.id).toString().replace(/[^\w-]+/g, "_")}`;
+      face.name = group.name + "_LED"; back.name = group.name + "_cuerpo";
+      face.userData.id = s.id;
+      back.userData.id = s.id;
+
+      const auto = pos.get(s.id).clone();
+      const v = s.view3d || {};
+      group.position.set(auto.x + num(v.dx, 0), auto.y + num(v.dy, 0), auto.z + num(v.dz, 0));
+      const R = Array.isArray(v.rot) ? v.rot : (autoRotMap.get(s.id) || [0, 0, 0]);
+      group.rotation.set(rad(R[0]), rad(R[1]), rad(R[2]));
+      scene.add(group);
+
+      V.items.set(s.id, { group, face, back, outline: edges, label, tex, cv, ctx: cv.getContext("2d"), tw, th, auto, s });
+    });
+
+    V.sig = signature();
+    V.dirty = true;
+    applyEnvFlags();
+    placeStage();
+    select(V.items.has(keepSel) ? keepSel : null, true);
+  }
+
+  function placeStage() {
+    const frontZ = V.stageFrontZ || 0;
+    stageGroup.position.set(0, 0, frontZ - STAGE.d / 2);
+    djGroup.position.set(0, STAGE.h, frontZ - STAGE.d / 2 - 0.35);
+  }
+
+  function applyEnvFlags() {
+    const c = cfg();
+    gridGroup.visible = !!c.grid;
+    stageGroup.visible = !!c.stage;
+    djGroup.visible = !!c.stage && !!c.dj;
+    V.items.forEach((it) => { it.label.visible = !!c.labels; });
+    transform.setTranslationSnap(c.snap ? c.moveStep : null);
+    transform.setRotationSnap(c.snap ? rad(c.rotStep) : null);
+  }
+
+  /* ------------------------------ textura en vivo ------------------------------ */
+  function refreshTextures(force) {
+    if (!V.items.size) return;
+    const R = LED.RenderEngine, A = LED.AnimationEngine;
+    R.computeCanvasBounds();
+    const w = state.canvas.computedWidth, h = state.canvas.computedHeight;
+    if (!V.full) { V.full = document.createElement("canvas"); V.fullCtx = V.full.getContext("2d"); }
+    if (V.full.width !== w || V.full.height !== h) { V.full.width = w; V.full.height = h; }
+    const isAnim = A.isActive();
+    R.renderFrame(V.fullCtx, w, h, isAnim ? A.currentTime : 0, { animate: isAnim, showOverlays: false, transparentBg: false });
+    V.items.forEach((it) => {
+      it.ctx.imageSmoothingEnabled = true;
+      it.ctx.drawImage(V.full, it.s.x, it.s.y, it.s.widthPx, it.s.heightPx, 0, 0, it.tw, it.th);
+      it.tex.needsUpdate = true;
+    });
+  }
+
+  /* ------------------------------ selección y gizmo ------------------------------ */
+  function select(id, silent) {
+    V.selId = id && V.items.has(id) ? id : null;
+    V.items.forEach((it, k) => { it.outline.visible = k === V.selId; });
+    if (V.selId) {
+      transform.attach(V.items.get(V.selId).group);
+      transform.setMode(V.tool);
+      transform.setSpace(V.tool === "translate" ? "world" : "local");
+      if (!silent) {
+        state.selectedScreenId = V.selId;
+        state.selectedScreenIds = [V.selId];
+      }
+    } else {
+      transform.detach();
+    }
+    V.needsDraw = true;
+    renderPanel();
+  }
+
+  function writeOffsets(it) {
+    const g = it.group;
+    it.s.view3d = {
+      dx: f2(g.position.x - it.auto.x), dy: f2(g.position.y - it.auto.y), dz: f2(g.position.z - it.auto.z),
+      rot: [Math.round(deg(g.rotation.x) * 10) / 10, Math.round(deg(g.rotation.y) * 10) / 10, Math.round(deg(g.rotation.z) * 10) / 10]
+    };
+  }
+
+  function onGizmoChange() {
+    const it = V.items.get(V.selId);
+    if (!it) return;
+    writeOffsets(it);
+    placeStage();
+    updatePanelValues();
+    V.needsDraw = true;
+  }
+  function onGizmoEnd() { LED.Persistence.saveAuto(); }
+
+  /* ------------------------------ puntero ------------------------------ */
+  const ray = new THREE.Raycaster();
+  const ndc = new THREE.Vector2();
+  function bindPointer() {
+    let down = null;
+    glCanvas.addEventListener("pointerdown", (e) => { down = { x: e.clientX, y: e.clientY, axis: transform.axis }; });
+    glCanvas.addEventListener("pointerup", (e) => {
+      if (!down || V.dragging || down.axis) { down = null; return; }
+      const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+      down = null;
+      if (moved > 4 || e.button !== 0) return;
+      const r = glCanvas.getBoundingClientRect();
+      ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(ndc, camera);
+      const targets = [];
+      V.items.forEach((it) => targets.push(it.face, it.back));
+      const hit = ray.intersectObjects(targets, false)[0];
+      select(hit ? hit.object.userData.id : null);
+      syncSidebarSelection();
+    });
+  }
+
+  function syncSidebarSelection() {
+    // refresca la lista de pantallas del panel izquierdo (si la app lo expone)
+    try { const U = LED.UIController; if (U) { U.updateActiveScreenForm && U.updateActiveScreenForm(); U.updateSelectionHint && U.updateSelectionHint(); U.updateScreensSelector && U.updateScreensSelector(); } } catch (e) { /* noop */ }
+    try { LED.RenderEngine.render(); } catch (e) { /* noop */ }
+  }
+
+  /* ------------------------------ panel ------------------------------ */
+  function renderPanel() {
+    const c = cfg();
+    const it = V.items.get(V.selId);
+    const selHtml = it ? `
+      <div class="v3d-sel">${it.s.label || ""} ${it.s.location ? "· " + it.s.location : ""} — ${f2(it.s.widthM)} × ${f2(it.s.heightM)} m</div>
+      <div class="row grid3"><div><span>X (m)</span><input type="number" step="0.05" data-f="px"></div><div><span>Y (m)</span><input type="number" step="0.05" data-f="py"></div><div><span>Z (m)</span><input type="number" step="0.05" data-f="pz"></div></div>
+      <div class="row grid3"><div><span>Rot X°</span><input type="number" step="5" data-f="rx"></div><div><span>Rot Y°</span><input type="number" step="5" data-f="ry"></div><div><span>Rot Z°</span><input type="number" step="5" data-f="rz"></div></div>
+      <div class="row"><label>Montaje</label><select data-c="role" style="flex:1;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px"><option value="ceiling" ${roleOf(it.s) === "ceiling" ? "selected" : ""}>Techo</option><option value="wall" ${roleOf(it.s) === "wall" ? "selected" : ""}>Pared detrás del DJ</option></select></div>
+      <div class="btns" style="margin-top:6px"><button data-a="floor">Apoyar en piso</button><button data-a="reset-one">Restaurar</button></div>`
+      : `<div class="v3d-none">Hacé clic en una pantalla para moverla o rotarla.</div>`;
+    panel.innerHTML = `
+      <h4>Herramienta</h4>
+      <div class="btns"><button data-a="tool-translate" class="${V.tool === "translate" ? "on" : ""}">Mover (W)</button><button data-a="tool-rotate" class="${V.tool === "rotate" ? "on" : ""}">Rotar (E)</button></div>
+      <label class="chk"><input type="checkbox" data-c="snap" ${c.snap ? "checked" : ""}> Ajuste por pasos</label>
+      <div class="row"><label>Mover</label><input type="number" data-c="moveStep" step="0.05" min="0.01" value="${c.moveStep}" style="width:64px"> <label>m</label>
+      <label style="margin-left:6px">Rotar</label><input type="number" data-c="rotStep" step="5" min="1" value="${c.rotStep}" style="width:56px"> <label>°</label></div>
+      <h4>Pantalla seleccionada</h4>${selHtml}
+      <h4>Vista</h4>
+      <div class="btns"><button data-a="view-persp">Perspectiva</button><button data-a="view-front">Frente</button><button data-a="view-bottom">Desde abajo</button><button data-a="view-top">Arriba</button><button data-a="view-side">Lateral</button><button data-a="frame">Encuadrar (F)</button></div>
+      <h4>Techo</h4>
+      <div class="row"><label>Altura del techo</label><input type="number" step="0.1" min="1" data-c="ceilH" value="${c.ceilH}" style="width:70px"> <label>m</label></div>
+      <h4>Entorno</h4>
+      <label class="chk"><input type="checkbox" data-c="grid" ${c.grid ? "checked" : ""}> Grilla de piso (1 m)</label>
+      <label class="chk"><input type="checkbox" data-c="stage" ${c.stage ? "checked" : ""}> Escenario y cabina de DJ</label>
+      <label class="chk"><input type="checkbox" data-c="dj" ${c.dj ? "checked" : ""}> DJ de pie (1,70 m)</label>
+      <label class="chk"><input type="checkbox" data-c="labels" ${c.labels ? "checked" : ""}> Etiquetas de pantallas</label>
+      <h4>Pantallas</h4>
+      <div class="btns"><button data-a="reset-all">Restaurar layout del lienzo</button></div>
+      <h4>Exportar</h4>
+      <div class="btns"><button data-a="shot">Captura PNG</button><button data-a="glb">Escena 3D (.glb)</button></div>
+      <div class="v3d-none" style="margin-top:4px">El .glb abre en Blender, TouchDesigner, Unity, etc. con tamaños reales en metros y la imagen actual en cada pantalla.</div>`;
+    updatePanelValues();
+  }
+
+  function updatePanelValues() {
+    const it = V.items.get(V.selId);
+    if (!it) return;
+    const set = (k, v) => { const el = panel.querySelector(`[data-f="${k}"]`); if (el && document.activeElement !== el) el.value = f2(v); };
+    set("px", it.group.position.x); set("py", it.group.position.y); set("pz", it.group.position.z);
+    set("rx", deg(it.group.rotation.x)); set("ry", deg(it.group.rotation.y)); set("rz", deg(it.group.rotation.z));
+  }
+
+  panel.addEventListener("input", (e) => {
+    const f = e.target.dataset && e.target.dataset.f;
+    if (f) {
+      const it = V.items.get(V.selId); if (!it) return;
+      const v = parseFloat(e.target.value); if (!Number.isFinite(v)) return;
+      const g = it.group;
+      if (f === "px") g.position.x = v; else if (f === "py") g.position.y = v; else if (f === "pz") g.position.z = v;
+      else if (f === "rx") g.rotation.x = rad(v); else if (f === "ry") g.rotation.y = rad(v); else if (f === "rz") g.rotation.z = rad(v);
+      writeOffsets(it); placeStage(); V.needsDraw = true;
+      LED.Persistence.saveAuto();
+    }
+    const c = e.target.dataset && e.target.dataset.c;
+    if (c && (c === "moveStep" || c === "rotStep")) {
+      const v = parseFloat(e.target.value); if (v > 0) { setCfg({ [c]: v }); applyEnvFlags(); }
+    }
+    if (c === "ceilH") {
+      const v = parseFloat(e.target.value); if (v >= 1 && v <= 30) { setCfg({ ceilH: v }); V.sig = ""; }
+    }
+  });
+  panel.addEventListener("change", (e) => {
+    const c = e.target.dataset && e.target.dataset.c;
+    if (c && e.target.type === "checkbox") { setCfg({ [c]: e.target.checked }); applyEnvFlags(); V.needsDraw = true; }
+    if (c === "role") {
+      const it = V.items.get(V.selId);
+      if (it) { it.s.role3d = e.target.value; delete it.s.view3d; V.sig = ""; LED.Persistence.saveAuto(); }
+    }
+  });
+  panel.addEventListener("click", (e) => {
+    const a = e.target.dataset && e.target.dataset.a;
+    if (!a) return;
+    const it = V.items.get(V.selId);
+    if (a === "tool-translate" || a === "tool-rotate") { setTool(a.slice(5)); }
+    else if (a === "floor" && it) {
+      const box = new THREE.Box3().setFromObject(it.back);
+      it.group.position.y += -box.min.y; writeOffsets(it); LED.Persistence.saveAuto(); updatePanelValues(); V.needsDraw = true;
+    } else if (a === "reset-one" && it) {
+      delete it.s.view3d; LED.Persistence.saveAuto(); V.sig = ""; // fuerza reconstrucción
+    } else if (a === "reset-all") {
+      state.screens.forEach((s) => { delete s.view3d; delete s.role3d; }); LED.Persistence.saveAuto(); V.sig = "";
+    } else if (a === "frame") frameAll();
+    else if (a.startsWith("view-")) setView(a.slice(5));
+    else if (a === "shot") screenshot();
+    else if (a === "glb") exportGLB();
+  });
+
+  function setTool(t) {
+    V.tool = t;
+    transform.setMode(t);
+    transform.setSpace(t === "translate" ? "world" : "local");
+    renderPanel();
+    V.needsDraw = true;
+  }
+
+  /* ------------------------------ cámara ------------------------------ */
+  function bounds() {
+    const b = new THREE.Box3();
+    V.items.forEach((it) => b.expandByObject(it.group));
+    if (stageGroup && stageGroup.visible && !b.isEmpty()) b.expandByObject(stageGroup);
+    if (b.isEmpty()) b.set(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
+    return b;
+  }
+  function frameAll(dir) {
+    if (!dir) { setView("persp"); return; }
+    const b = bounds(), c = b.getCenter(new THREE.Vector3()), s = b.getSize(new THREE.Vector3());
+    const r = Math.max(s.x, s.y, s.z, 1) * 0.5;
+    const dist = r / Math.tan(rad(camera.fov / 2)) * 1.25 + 1;
+    const d = dir.clone().normalize();
+    orbit.target.copy(c);
+    camera.position.copy(c).addScaledVector(d, dist);
+    camera.near = 0.05; camera.far = Math.max(500, dist * 20); camera.updateProjectionMatrix();
+    orbit.update();
+    V.needsDraw = true;
+  }
+  function setView(v) {
+    const dirs = {
+      persp: new THREE.Vector3(0.5, -0.02, 1),
+      front: new THREE.Vector3(0, 0.0001, 1), top: new THREE.Vector3(0, 1, 0.0001),
+      bottom: new THREE.Vector3(0, -1, 0.0001), side: new THREE.Vector3(1, 0.0001, 0)
+    };
+    frameAll(dirs[v] || dirs.persp);
+  }
+
+  function screenshot() {
+    draw(true);
+    glCanvas.toBlob((blob) => {
+      if (!blob) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `vista3d_${Date.now()}.png`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }, "image/png");
+  }
+
+  function exportGLB() {
+    if (!window.THREE.GLTFExporter || !V.items.size) { alert("No hay pantallas para exportar (o falta GLTFExporter)."); return; }
+    refreshTextures();
+    const restore = [];
+    V.items.forEach((it) => [it.outline, it.label].forEach((o) => { restore.push([o, o.visible]); o.visible = false; }));
+    const groups = Array.from(V.items.values()).map((it) => it.group);
+    const finish = () => restore.forEach(([o, v]) => { o.visible = v; });
+    try {
+      new THREE.GLTFExporter().parse(groups, (buf) => {
+        finish();
+        const blob = new Blob([buf], { type: "model/gltf-binary" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `pantallas_3d_${Date.now()}.glb`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+      }, (err) => { finish(); alert("No se pudo exportar el .glb: " + (err && err.message || err)); }, { binary: true, onlyVisible: true, maxTextureSize: 4096 });
+    } catch (err) { finish(); alert("No se pudo exportar el .glb: " + err.message); }
+  }
+
+  /* ------------------------------ loop ------------------------------ */
+  function resize() {
+    const w = Math.max(10, root.clientWidth), h = Math.max(10, root.clientHeight);
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    V.needsDraw = true;
+  }
+
+  function draw(force) {
+    renderer.render(scene, camera);
+    V.needsDraw = false;
+  }
+
+  function tick(ts) {
+    if (!V.isOpen) return;
+    V.raf = requestAnimationFrame(tick);
+
+    // sincronización con el editor 2D
+    const sig = signature();
+    if (sig !== V.sig) rebuild();
+    const sel2d = state.selectedScreenId;
+    if (sel2d !== V.selId && sel2d !== V.lastSel2d) { V.lastSel2d = sel2d; if (V.items.has(sel2d)) select(sel2d, true); }
+    V.lastSel2d = sel2d;
+
+    const anim = LED.AnimationEngine.isActive();
+    if (V.dirty || (anim && ts - V.lastFrame > 33)) {
+      V.dirty = false; V.lastFrame = ts;
+      refreshTextures();
+      V.needsDraw = true;
+    }
+    if (V.needsDraw || anim) draw();
+  }
+
+  function open() {
+    init();
+    V.isOpen = true;
+    root.classList.add("open");
+    resize();
+    V.sig = "";
+    rebuild();
+    if (state.selectedScreenId && V.items.has(state.selectedScreenId)) select(state.selectedScreenId, true);
+    if (!V.framed) { frameAll(); V.framed = true; }
+    V.dirty = true;
+    cancelAnimationFrame(V.raf);
+    V.raf = requestAnimationFrame(tick);
+    glCanvas.focus();
+  }
+  function close() {
+    V.isOpen = false;
+    root.classList.remove("open");
+    cancelAnimationFrame(V.raf);
+  }
+
+  btn.addEventListener("click", () => (V.isOpen ? close() : open()));
+  root.querySelector("#v3d-close").addEventListener("click", close);
+
+  document.addEventListener("keydown", (e) => {
+    const t = e.target;
+    const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+    if (typing) return;
+    if (!V.isOpen) { if ((e.key === "v" || e.key === "V") && !e.ctrlKey && !e.metaKey && !e.altKey) open(); return; }
+    if (e.key === "Escape") close();
+    else if (e.key === "w" || e.key === "W") setTool("translate");
+    else if (e.key === "e" || e.key === "E") setTool("rotate");
+    else if (e.key === "f" || e.key === "F") frameAll();
+  });
+
+  // Cambios en el editor 2D (cualquier edición llama a RenderEngine.render): marcar para refrescar texturas
+  const origRender = LED.RenderEngine.render;
+  LED.RenderEngine.render = function () {
+    const r = origRender.apply(this, arguments);
+    V.dirty = true;
+    return r;
+  };
+
+  // Utilidades para pruebas
+  window.V3D = { exportGLB, open, close, select, setTool, frameAll, setView, state: V, renderOnce: () => { if (!inited) init(); refreshTextures(); draw(true); } };
+  }
+})();

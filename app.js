@@ -7621,6 +7621,10 @@
     HistoryEngine.reset();
     HexColorFields.init();
 
+    // Puente para módulos externos (Vista 3D)
+    window.LED = { state, RenderEngine, AnimationEngine, Persistence, HistoryEngine, UIController };
+    window.dispatchEvent(new Event("led-ready"));
+
     RenderEngine.render();
     setTimeout(() => {
       ViewportEngine.zoomToFit();
