@@ -15,7 +15,7 @@
   const LED = window.LED;
   const state = LED.state;
 
-  const DEF = { grid: true, stage: true, labels: true, snap: false, moveStep: 0.1, rotStep: 15, ceilH: 4.5, texQ: 1024, fps: 24 };
+  const DEF = { grid: true, stage: true, labels: true, snap: false, moveStep: 0.1, rotStep: 15, ceilH: 4.5, texQ: 1024, fps: 24, magnet: true, magnetDist: 0.15, sym: false, axisShow: true };
   const STAGE = { w: 5, d: 3, h: 0.8, overhang: 1.5 };
   const deg = (r) => r * 180 / Math.PI;
   const rad = (d) => d * Math.PI / 180;
@@ -69,10 +69,11 @@
     <canvas class="v3d-gl" tabindex="0"></canvas>
     <div class="v3d-top">
       <button id="v3d-close">← Volver al lienzo 2D</button>
-      <div class="v3d-title">Vista 3D · v6</div>
+      <div class="v3d-title">Vista 3D · v8</div>
     </div>
     <div class="v3d-panel" id="v3d-panel"></div>
-    <div class="v3d-hint">Clic izq: orbitar · Clic der / Shift: desplazar · Rueda: zoom · Clic: seleccionar (Shift suma) · W mover · E rotar · F encuadrar</div>`;
+    <div class="v3d-magnet" style="display:none;position:absolute;left:50%;top:48px;transform:translateX(-50%);background:rgba(255,200,0,.92);color:#111;font-size:12px;font-weight:600;padding:4px 10px;border-radius:6px;pointer-events:none"></div>
+    <div class="v3d-hint">Clic izq: orbitar · Clic der / Shift: desplazar · Rueda: zoom · Clic: seleccionar (Shift suma) · W mover · E rotar · F encuadrar · Alt: sin imán</div>`;
   if (getComputedStyle(viewport).position === "static") viewport.style.position = "relative";
   viewport.appendChild(root);
   const glCanvas = root.querySelector("canvas.v3d-gl");
@@ -340,6 +341,7 @@
     applyEnvFlags();
     placeStage();
     select(keepSel, true);
+    updateAxis();
   }
 
   function placeStage() {
@@ -416,6 +418,7 @@
       transform.setMode(V.tool);
       transform.setSpace(V.tool === "translate" ? "world" : "local");
     }
+    findPartner();
     if (!silent) {
       state.selectedScreenId = V.selId;
       state.selectedScreenIds = ids.slice();
@@ -433,22 +436,180 @@
     V.offSig = offsSig();
   }
 
+  /* ------------------------------ eje central y simetría ------------------------------ */
+  /** X del eje central: centro de la(s) pantalla(s) de pared; si no hay, centro de todas. */
+  function axisX() {
+    const walls = Array.from(V.items.keys()).filter((id) => roleOf(V.items.get(id).s) === "wall");
+    const ids = walls.length ? walls : Array.from(V.items.keys());
+    if (!ids.length) return 0;
+    const b = boxOf(ids);
+    return (b.min.x + b.max.x) / 2;
+  }
+  function updateAxis() {
+    if (V.axisGroup) {
+      scene.remove(V.axisGroup);
+      V.axisGroup.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
+      V.axisGroup = null;
+    }
+    if (!cfg().axisShow || !V.items.size) { V.needsDraw = true; return; }
+    const all = boxOf(Array.from(V.items.keys()));
+    const cx = axisX(), z0 = all.min.z - 2.5, z1 = all.max.z + 2.5, top = Math.max(all.max.y, 0.5);
+    const g = new THREE.Group();
+    const mat = () => new THREE.LineDashedMaterial({ color: 0x00e5ff, dashSize: 0.25, gapSize: 0.12, transparent: true, opacity: 0.85 });
+    const line = (a, b) => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), mat()); l.computeLineDistances(); g.add(l); };
+    line(new THREE.Vector3(cx, 0.012, z0), new THREE.Vector3(cx, 0.012, z1));      // en el piso
+    line(new THREE.Vector3(cx, top, z0), new THREE.Vector3(cx, top, z1));          // arriba
+    line(new THREE.Vector3(cx, 0.012, all.min.z - 0.05), new THREE.Vector3(cx, top, all.min.z - 0.05)); // vertical al fondo
+    g.name = "EjeCentral";
+    g.userData.ref = true;
+    V.axisGroup = g; scene.add(g); V.needsDraw = true;
+  }
+  /** Calcula la pantalla "gemela" (simétrica respecto al eje) de la seleccionada, si hay una sola. */
+  function findPartner() {
+    V.partnerId = null; V.symCx = axisX();
+    if (V.sel.length !== 1) return;
+    const me = V.items.get(V.sel[0]); if (!me) return;
+    const role = roleOf(me.s);
+    const mx = 2 * V.symCx - me.group.position.x;
+    let best = null;
+    V.items.forEach((it, id) => {
+      if (id === V.sel[0] || roleOf(it.s) !== role) return;
+      const d = Math.hypot(it.group.position.x - mx, it.group.position.y - me.group.position.y, it.group.position.z - me.group.position.z);
+      if (d < 3 && (!best || d < best.d)) best = { d, id };
+    });
+    if (best && Math.abs(me.group.position.x - V.symCx) > 0.05) V.partnerId = best.id;
+  }
+  function mirrorPartner() {
+    if (!cfg().sym || !V.partnerId || V.sel.length !== 1) return;
+    const me = V.items.get(V.sel[0]), pt = V.items.get(V.partnerId);
+    if (!me || !pt) return;
+    const g = me.group;
+    pt.group.position.set(2 * V.symCx - g.position.x, g.position.y, g.position.z);
+    pt.group.rotation.set(g.rotation.x, -g.rotation.y, -g.rotation.z);
+    writeOffsets(pt);
+  }
+  /** Centra la selección (como conjunto) sobre el eje central. */
+  function centerOnAxis() {
+    if (!V.sel.length) return;
+    const ids = V.sel.slice();
+    const cx = axisX();
+    releasePivot(false);
+    const b = boxOf(ids);
+    const d = cx - (b.min.x + b.max.x) / 2;
+    ids.forEach((id) => { const it = V.items.get(id); if (it) { it.group.position.x += d; writeOffsets(it); } });
+    placeStage(); LED.Persistence.saveAuto(); select(ids, true); updateAxis(); V.needsDraw = true;
+  }
+
+  /* ------------------------------ imán y alineación ------------------------------ */
+  const AX = ["x", "y", "z"];
+  function boxOf(ids) {
+    const b = new THREE.Box3();
+    ids.forEach((id) => { const it = V.items.get(id); if (it) { it.back.updateWorldMatrix(true, false); b.union(new THREE.Box3().setFromObject(it.back)); } });
+    return b;
+  }
+  /** Desplaza el objeto que se arrastra para que sus bordes/centro coincidan con los de otras pantallas (a menos de magnetDist). */
+  function applyMagnet(obj) {
+    const c = cfg();
+    V.altDown = V.altDown || false;
+    if (!c.magnet || V.altDown || V.tool !== "translate") { setMagnetMsg(""); return; }
+    const mine = boxOf(V.sel);
+    if (mine.isEmpty()) return;
+    const axisStr = String(V.forceAxis || transform.axis || "").toLowerCase();
+    const others = Array.from(V.items.keys()).filter((id) => !V.sel.includes(id) && !(c.sym && id === V.partnerId));
+    if (!others.length && !c.axisShow) return;
+    const msgs = [];
+    AX.forEach((ax) => {
+      if (axisStr.indexOf(ax) < 0) return;
+      const mv = [mine.min[ax], (mine.min[ax] + mine.max[ax]) / 2, mine.max[ax]];
+      let best = null;
+      others.forEach((id) => {
+        const ob = boxOf([id]);
+        const ov = [ob.min[ax], (ob.min[ax] + ob.max[ax]) / 2, ob.max[ax]];
+        mv.forEach((m, i) => ov.forEach((o, j) => {
+          const d = o - m;
+          if (Math.abs(d) <= c.magnetDist && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, id, i, j };
+        }));
+      });
+      if (ax === "x" && c.axisShow) {
+        const cx = V.symCx != null ? V.symCx : axisX();
+        mv.forEach((m, i) => { const d = cx - m; if (Math.abs(d) <= c.magnetDist && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, id: null, i, j: 1 }; });
+      }
+      if (best) {
+        obj.position[ax] += best.d;
+        const nm = ["borde −", "centro", "borde +"];
+        const it = best.id ? V.items.get(best.id) : null;
+        msgs.push(ax.toUpperCase() + ": " + nm[best.i] + " ↔ " + (it ? nm[best.j] + " de " + (it.s.label || best.id) : "eje central"));
+      }
+    });
+    setMagnetMsg(msgs.join("  ·  "));
+  }
+  function setMagnetMsg(t) {
+    if (!V.magnetEl) V.magnetEl = root.querySelector(".v3d-magnet");
+    if (V.magnetEl) { V.magnetEl.textContent = t; V.magnetEl.style.display = t ? "block" : "none"; }
+  }
+  /** Alinea las pantallas seleccionadas con la primera seleccionada (referencia). axis: x|y|z · mode: min|mid|max */
+  function alignSel(ax, mode) {
+    if (V.sel.length < 2) return;
+    const ids = V.sel.slice();
+    releasePivot(false);
+    const ref = boxOf([ids[0]]);
+    const pick = (b) => (mode === "min" ? b.min[ax] : mode === "max" ? b.max[ax] : (b.min[ax] + b.max[ax]) / 2);
+    const target = pick(ref);
+    ids.slice(1).forEach((id) => {
+      const it = V.items.get(id); if (!it) return;
+      const d = target - pick(boxOf([id]));
+      it.group.position[ax] += d;
+      writeOffsets(it);
+    });
+    placeStage();
+    LED.Persistence.saveAuto();
+    select(ids, true);
+    updatePanelValues();
+    V.needsDraw = true;
+  }
+  /** Pega las demás pantallas contra la de referencia: su borde − queda en el borde + de la referencia (o al revés). */
+  function abutSel(ax, side) {
+    if (V.sel.length < 2) return;
+    const ids = V.sel.slice();
+    releasePivot(false);
+    const ref = boxOf([ids[0]]);
+    ids.slice(1).forEach((id) => {
+      const it = V.items.get(id); if (!it) return;
+      const b = boxOf([id]);
+      const d = side === "after" ? ref.max[ax] - b.min[ax] : ref.min[ax] - b.max[ax];
+      it.group.position[ax] += d;
+      writeOffsets(it);
+    });
+    placeStage();
+    LED.Persistence.saveAuto();
+    select(ids, true);
+    V.needsDraw = true;
+  }
+  window.addEventListener("keydown", (e) => { if (e.key === "Alt") V.altDown = true; });
+  window.addEventListener("keyup", (e) => { if (e.key === "Alt") V.altDown = false; });
+  window.addEventListener("blur", () => { V.altDown = false; });
+
   function onGizmoChange() {
+    if (V.dragging) applyMagnet(V.pivot || V.items.get(V.selId)?.group || { position: new THREE.Vector3() });
     if (V.pivot) { V.needsDraw = true; return; } // varias: se guarda al soltar
     const it = V.items.get(V.selId);
     if (!it) return;
     writeOffsets(it);
+    mirrorPartner();
     placeStage();
     updatePanelValues();
     V.needsDraw = true;
   }
   function onGizmoEnd() {
+    setMagnetMsg("");
     if (V.pivot) {
       const ids = V.sel.slice();
       releasePivot(true);
       select(ids, true);   // vuelve a armar el pivote en el nuevo centro
     }
     placeStage();
+    findPartner();
+    updateAxis();
     LED.Persistence.saveAuto();
   }
 
@@ -494,18 +655,27 @@
       <div class="v3d-sel">${V.sel.length} pantallas seleccionadas</div>
       <div class="v3d-none" style="margin-bottom:4px">El gizmo las mueve o rota juntas.</div>
       <div class="row"><label>Montaje</label><select data-c="role" style="flex:1;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px"><option value="">— mixto —</option><option value="ceiling">Techo</option><option value="wall">Pared detrás del DJ</option></select></div>
-      <div class="btns" style="margin-top:6px"><button data-a="reset-one">Restaurar</button><button data-a="sel-none">Deseleccionar</button></div>` : it ? `
+      <div class="btns" style="margin-top:6px"><button data-a="reset-one">Restaurar</button><button data-a="sel-none">Deseleccionar</button></div>
+      <div class="btns" style="margin-top:4px"><button data-a="center-axis">Centrar conjunto en el eje</button></div>
+      <h4>Alinear (referencia: ${(V.items.get(V.sel[0]).s.label) || "la 1ª seleccionada"})</h4>
+      <div class="v3d-none" style="margin-bottom:4px">Las demás se mueven hasta coincidir con la primera que elegiste.</div>
+      ${[["x", "Ancho X", "Izq", "Centro", "Der"], ["y", "Alto Y", "Abajo", "Centro", "Arriba"], ["z", "Prof. Z", "Fondo", "Centro", "Frente"]].map((r) => `<div class="row"><label style="min-width:56px">${r[1]}</label><div class="btns" style="flex:1"><button data-al="${r[0]}:min">${r[2]}</button><button data-al="${r[0]}:mid">${r[3]}</button><button data-al="${r[0]}:max">${r[4]}</button></div></div>`).join("")}
+      <div class="row"><label style="min-width:56px">Pegar X</label><div class="btns" style="flex:1"><button data-ab="x:before">← a la izq.</button><button data-ab="x:after">a la der. →</button></div></div>` : it ? `
       <div class="v3d-sel">${it.s.label || ""} ${it.s.location ? "· " + it.s.location : ""} — ${f2(it.s.widthM)} × ${f2(it.s.heightM)} m</div>
       <div class="row grid3"><div><span>X (m)</span><input type="number" step="0.05" data-f="px"></div><div><span>Y (m)</span><input type="number" step="0.05" data-f="py"></div><div><span>Z (m)</span><input type="number" step="0.05" data-f="pz"></div></div>
       <div class="row grid3"><div><span>Rot X°</span><input type="number" step="5" data-f="rx"></div><div><span>Rot Y°</span><input type="number" step="5" data-f="ry"></div><div><span>Rot Z°</span><input type="number" step="5" data-f="rz"></div></div>
       <div class="row"><label>Montaje</label><select data-c="role" style="flex:1;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px"><option value="ceiling" ${roleOf(it.s) === "ceiling" ? "selected" : ""}>Techo</option><option value="wall" ${roleOf(it.s) === "wall" ? "selected" : ""}>Pared detrás del DJ</option></select></div>
-      <div class="btns" style="margin-top:6px"><button data-a="floor">Apoyar en piso</button><button data-a="reset-one">Restaurar</button></div>`
+      <div class="btns" style="margin-top:6px"><button data-a="floor">Apoyar en piso</button><button data-a="center-axis">Centrar en el eje</button><button data-a="reset-one">Restaurar</button></div>`
       : `<div class="v3d-none">Hacé clic en una pantalla para moverla o rotarla. Shift + clic suma varias.</div>`;
     panel.innerHTML = `
       <h4>Historial</h4>
       <div class="btns"><button data-a="undo">↶ Deshacer (Ctrl+Z)</button><button data-a="redo">Rehacer (Ctrl+Y) ↷</button></div>
       <h4>Herramienta</h4>
       <div class="btns"><button data-a="tool-translate" class="${V.tool === "translate" ? "on" : ""}">Mover (W)</button><button data-a="tool-rotate" class="${V.tool === "rotate" ? "on" : ""}">Rotar (E)</button></div>
+      <label class="chk"><input type="checkbox" data-c="sym" ${c.sym ? "checked" : ""}> Simetría: la gemela se mueve en espejo respecto al eje</label>
+      <label class="chk"><input type="checkbox" data-c="axisShow" ${c.axisShow ? "checked" : ""}> Mostrar eje central (celeste)</label>
+      <label class="chk"><input type="checkbox" data-c="magnet" ${c.magnet ? "checked" : ""}> Imán a bordes y centros de otras pantallas</label>
+      <div class="row"><label>Alcance del imán</label><input type="number" data-c="magnetDist" step="0.05" min="0.02" value="${c.magnetDist}" style="width:64px"> <label>m</label></div>
       <label class="chk"><input type="checkbox" data-c="snap" ${c.snap ? "checked" : ""}> Ajuste por pasos</label>
       <div class="row"><label>Mover</label><input type="number" data-c="moveStep" step="0.05" min="0.01" value="${c.moveStep}" style="width:64px"> <label>m</label>
       <label style="margin-left:6px">Rotar</label><input type="number" data-c="rotStep" step="5" min="1" value="${c.rotStep}" style="width:56px"> <label>°</label></div>
@@ -545,10 +715,11 @@
       const g = it.group;
       if (f === "px") g.position.x = v; else if (f === "py") g.position.y = v; else if (f === "pz") g.position.z = v;
       else if (f === "rx") g.rotation.x = rad(v); else if (f === "ry") g.rotation.y = rad(v); else if (f === "rz") g.rotation.z = rad(v);
-      writeOffsets(it); placeStage(); V.needsDraw = true;
+      writeOffsets(it); mirrorPartner(); placeStage(); V.needsDraw = true;
       LED.Persistence.saveAuto();
     }
     const c = e.target.dataset && e.target.dataset.c;
+    if (c === "magnetDist") { const v = parseFloat(e.target.value); if (v > 0) setCfg({ magnetDist: v }); }
     if (c && (c === "moveStep" || c === "rotStep")) {
       const v = parseFloat(e.target.value); if (v > 0) { setCfg({ [c]: v }); applyEnvFlags(); }
     }
@@ -558,7 +729,7 @@
   });
   panel.addEventListener("change", (e) => {
     const c = e.target.dataset && e.target.dataset.c;
-    if (c && e.target.type === "checkbox") { setCfg({ [c]: e.target.checked }); applyEnvFlags(); V.needsDraw = true; }
+    if (c && e.target.type === "checkbox") { setCfg({ [c]: e.target.checked }); applyEnvFlags(); if (c === "axisShow") updateAxis(); V.needsDraw = true; }
     if (c === "texQ" || c === "fps") { setCfg({ [c]: parseInt(e.target.value, 10) }); if (c === "texQ") V.sig = ""; V.dirty = true; }
     if (c === "role") {
       if (e.target.value && V.sel.length) {
@@ -568,9 +739,13 @@
     }
   });
   panel.addEventListener("click", (e) => {
+    const al = e.target.dataset && e.target.dataset.al, ab = e.target.dataset && e.target.dataset.ab;
+    if (al) { const [ax, m] = al.split(":"); alignSel(ax, m); return; }
+    if (ab) { const [ax, m] = ab.split(":"); abutSel(ax, m); return; }
     const a = e.target.dataset && e.target.dataset.a;
     if (!a) return;
     const it = V.items.get(V.selId);
+    if (a === "center-axis") { centerOnAxis(); return; }
     if (a === "undo") { LED.HistoryEngine.undo(); return; }
     if (a === "redo") { LED.HistoryEngine.redo(); return; }
     if (a === "tool-translate" || a === "tool-rotate") { setTool(a.slice(5)); }
@@ -748,6 +923,6 @@
   };
 
   // Utilidades para pruebas
-  window.V3D = { _endDrag: () => onGizmoEnd(), project: (id) => { const it = V.items.get(id); const v = it.group.position.clone().project(camera); const r = glCanvas.getBoundingClientRect(); return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height]; }, exportGLB, open, close, select, setTool, frameAll, setView, state: V, renderOnce: () => { if (!inited) init(); refreshTextures(); draw(true); } };
+  window.V3D = { _sym: () => ({ partner: V.partnerId, cx: V.symCx }), centerOnAxis, updateAxis, axisX, _magnet: (id, axis) => { V.forceAxis = axis; const g = V.items.get(id).group; applyMagnet(g); V.forceAxis = null; return g.position.toArray(); }, alignSel, abutSel, boxOf, _endDrag: () => onGizmoEnd(), project: (id) => { const it = V.items.get(id); const v = it.group.position.clone().project(camera); const r = glCanvas.getBoundingClientRect(); return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height]; }, exportGLB, open, close, select, setTool, frameAll, setView, state: V, renderOnce: () => { if (!inited) init(); refreshTextures(); draw(true); } };
   }
 })();
