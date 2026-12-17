@@ -239,6 +239,7 @@
         strobeDuty: 50
       },
       canvasBg: "#000000",
+      viewGrid: true,
       distributeSpacing: 0
     },
     interaction: {
@@ -1238,6 +1239,8 @@
       } else {
         ctx.fillStyle = "#000000";
         ctx.fillRect(0, 0, w, h);
+        // Solo en la vista del editor (nunca en exportaciones): cuadrícula para ver dónde está el lienzo
+        if (showOverlays && !maskMode && state.settings.viewGrid !== false) this.renderViewGrid(ctx, w, h);
       }
 
       if (showOverlays && !maskMode) {
@@ -1332,10 +1335,44 @@
       this.renderMarquee(ctx);
 
       // 7. Actualizar HUD
+      const chkGrid = document.getElementById("chk-view-grid");
+      if (chkGrid) chkGrid.checked = state.settings.viewGrid !== false;
       const hudResText = document.getElementById("hud-res-text");
       if (hudResText) {
         hudResText.textContent = `${w} × ${h} px`;
       }
+    },
+
+    /** Cuadrícula de referencia (solo vista): paso adaptado al zoom, líneas cada 5 más marcadas y borde del lienzo. */
+    renderViewGrid(ctx, w, h) {
+      const z = (state.viewport && state.viewport.zoom) || 1;
+      const lw = Math.max(1, Math.round(1.5 / z));
+      const target = 80 / z;
+      const steps = [10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000];
+      let step = steps[steps.length - 1];
+      for (const st of steps) { if (st >= target) { step = st; break; } }
+      ctx.save();
+      ctx.lineWidth = lw;
+      const draw = (color, pred) => {
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        for (let x = 0, i = 0; x <= w; x += step, i++) if (pred(i)) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, h); }
+        for (let y = 0, j = 0; y <= h; y += step, j++) if (pred(j)) { ctx.moveTo(0, y + 0.5); ctx.lineTo(w, y + 0.5); }
+        ctx.stroke();
+      };
+      draw("#2b2b2b", (i) => i % 5 !== 0);
+      draw("#4a4a4a", (i) => i % 5 === 0);
+      // borde del lienzo
+      ctx.strokeStyle = "#8a8a8a";
+      ctx.lineWidth = lw * 2;
+      ctx.strokeRect(lw, lw, w - lw * 2, h - lw * 2);
+      // referencia de escala
+      const fs = Math.max(12, Math.round(13 / z));
+      ctx.font = `${fs}px sans-serif`;
+      ctx.fillStyle = "#8a8a8a";
+      ctx.textBaseline = "top";
+      ctx.fillText(`cuadrícula ${step} px`, lw * 4, lw * 4);
+      ctx.restore();
     },
 
     renderTransparencyGrid(ctx, w, h) {
@@ -2693,6 +2730,7 @@
 
       state.viewport.zoom = clampedZoom;
       this.updateTransform();
+      if (state.settings.viewGrid !== false && oldZoom !== clampedZoom) RenderEngine.render();
     },
 
     zoomBy(delta, clientX, clientY) {
@@ -3807,6 +3845,22 @@
     },
 
     bindTopbarControls() {
+      const hudTop = document.querySelector(".viewport-hud-top");
+      if (hudTop && !document.getElementById("chk-view-grid")) {
+        const lab = document.createElement("label");
+        lab.className = "hud-pill";
+        lab.title = "Muestra una cuadrícula detrás del lienzo (solo en pantalla, no se exporta)";
+        lab.style.cssText = "cursor:pointer;display:inline-flex;gap:6px;align-items:center;pointer-events:auto";
+        lab.innerHTML = '<input type="checkbox" id="chk-view-grid"> Cuadrícula de fondo';
+        hudTop.appendChild(lab);
+        const chk = lab.querySelector("input");
+        chk.checked = state.settings.viewGrid !== false;
+        chk.addEventListener("change", () => {
+          state.settings.viewGrid = chk.checked;
+          RenderEngine.render();
+          Persistence.saveAuto();
+        });
+      }
       const canvasBgSelect = document.getElementById("canvas-bg-select");
       if (canvasBgSelect) {
         canvasBgSelect.value = state.settings.canvasBg;
