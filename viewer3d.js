@@ -69,9 +69,14 @@
     <canvas class="v3d-gl" tabindex="0"></canvas>
     <div class="v3d-top">
       <button id="v3d-close">← Volver al lienzo 2D</button>
-      <div class="v3d-title">Vista 3D · v8</div>
+      <div class="v3d-title">Vista 3D · v9</div>
     </div>
     <div class="v3d-panel" id="v3d-panel"></div>
+    <div class="v3d-vprog" style="display:none;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:320px;background:rgba(14,14,18,.96);border:1px solid #30303b;border-radius:10px;padding:14px;color:#ddd;font-size:13px;z-index:5">
+      <div style="margin-bottom:8px;font-weight:600">Exportando video…</div>
+      <div style="height:8px;background:#26262f;border-radius:4px;overflow:hidden"><i style="display:block;height:100%;width:0;background:#ffb000"></i></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px"><span>—</span><button data-a="video-cancel" style="background:#26262f;color:#eee;border:1px solid #30303b;border-radius:5px;padding:3px 10px;cursor:pointer">Cancelar</button></div>
+    </div>
     <div class="v3d-magnet" style="display:none;position:absolute;left:50%;top:48px;transform:translateX(-50%);background:rgba(255,200,0,.92);color:#111;font-size:12px;font-weight:600;padding:4px 10px;border-radius:6px;pointer-events:none"></div>
     <div class="v3d-hint">Clic izq: orbitar · Clic der / Shift: desplazar · Rueda: zoom · Clic: seleccionar (Shift suma) · W mover · E rotar · F encuadrar · Alt: sin imán</div>`;
   if (getComputedStyle(viewport).position === "static") viewport.style.position = "relative";
@@ -585,6 +590,7 @@
     select(ids, true);
     V.needsDraw = true;
   }
+  root.querySelector("[data-a=\"video-cancel\"]").addEventListener("click", () => { V.vidCancel = true; });
   window.addEventListener("keydown", (e) => { if (e.key === "Alt") V.altDown = true; });
   window.addEventListener("keyup", (e) => { if (e.key === "Alt") V.altDown = false; });
   window.addEventListener("blur", () => { V.altDown = false; });
@@ -695,8 +701,17 @@
       <div class="btns"><button data-a="sel-all">Seleccionar todas (A)</button><button data-a="reset-all">Restaurar layout del lienzo</button></div>
       <h4>Exportar</h4>
       <div class="btns"><button data-a="shot">Captura PNG</button><button data-a="glb">Escena 3D (.glb)</button></div>
+      <h4>Video de la animación</h4>
+      <div class="row"><label>Resolución</label><select data-v="res" style="flex:1;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px">${Object.keys(VRES).map((k) => `<option value="${k}" ${V.vopt.res === k ? "selected" : ""}>${VRES[k]}</option>`).join("")}</select></div>
+      <div class="row"><label>Cámara</label><select data-v="cam" style="flex:1;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px"><option value="fixed" ${V.vopt.cam === "fixed" ? "selected" : ""}>Fija (la vista actual)</option><option value="orbit" ${V.vopt.cam === "orbit" ? "selected" : ""}>Giro 360° alrededor</option><option value="sway" ${V.vopt.cam === "sway" ? "selected" : ""}>Vaivén suave</option></select></div>
+      <div class="row"><label>Repeticiones del loop</label><select data-v="loops" style="width:70px;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px">${[1, 2, 3, 4, 6, 8].map((n) => `<option value="${n}" ${V.vopt.loops === n ? "selected" : ""}>${n}</option>`).join("")}</select>
+      <label style="margin-left:6px">fps</label><select data-v="fps" style="width:60px;background:#0b0b0f;color:#eee;border:1px solid #30303b;border-radius:4px;padding:4px">${[24, 25, 30, 60].map((n) => `<option value="${n}" ${V.vopt.fps === n ? "selected" : ""}>${n}</option>`).join("")}</select></div>
+      <div class="v3d-none v3d-vinfo" style="margin:2px 0 4px"></div>
+      <div class="btns"><button data-a="video">● Exportar video (.mp4)</button></div>
+      <div class="v3d-none" style="margin-top:4px">Se dibuja cuadro por cuadro (sin saltos aunque la PC vaya lenta). Usa la animación configurada en la pestaña Animación y la vista de cámara actual.</div>
       <div class="v3d-none" style="margin-top:4px">El .glb abre en Blender, TouchDesigner, Unity, etc. con tamaños reales en metros y la imagen actual en cada pantalla.</div>`;
     updatePanelValues();
+    updateVideoInfo();
   }
 
   function updatePanelValues() {
@@ -730,6 +745,8 @@
   panel.addEventListener("change", (e) => {
     const c = e.target.dataset && e.target.dataset.c;
     if (c && e.target.type === "checkbox") { setCfg({ [c]: e.target.checked }); applyEnvFlags(); if (c === "axisShow") updateAxis(); V.needsDraw = true; }
+    const vk = e.target.dataset && e.target.dataset.v;
+    if (vk) { V.vopt[vk] = vk === "res" || vk === "cam" ? e.target.value : parseInt(e.target.value, 10); updateVideoInfo(); }
     if (c === "texQ" || c === "fps") { setCfg({ [c]: parseInt(e.target.value, 10) }); if (c === "texQ") V.sig = ""; V.dirty = true; }
     if (c === "role") {
       if (e.target.value && V.sel.length) {
@@ -746,6 +763,8 @@
     if (!a) return;
     const it = V.items.get(V.selId);
     if (a === "center-axis") { centerOnAxis(); return; }
+    if (a === "video") { exportVideo(); return; }
+    if (a === "video-cancel") { V.vidCancel = true; return; }
     if (a === "undo") { LED.HistoryEngine.undo(); return; }
     if (a === "redo") { LED.HistoryEngine.redo(); return; }
     if (a === "tool-translate" || a === "tool-rotate") { setTool(a.slice(5)); }
@@ -816,6 +835,121 @@
     }, "image/png");
   }
 
+  /* ------------------------------ exportar video ------------------------------ */
+  V.vopt = { res: "1920x1080", cam: "fixed", loops: 1, fps: 30 };
+  const VRES = { "1280x720": "HD 1280×720", "1920x1080": "Full HD 1920×1080", "2560x1440": "2K 2560×1440", "3840x2160": "4K 3840×2160", "1080x1920": "Vertical 1080×1920", "1080x1080": "Cuadrado 1080×1080" };
+
+  function videoInfo() {
+    const A = LED.AnimationEngine, o = V.vopt;
+    let D = 1;
+    try { D = A.getLoopDuration(); } catch (e) { /* noop */ }
+    const sec = D * o.loops, frames = Math.max(1, Math.round(sec * o.fps));
+    return { sec, frames };
+  }
+  function updateVideoInfo() {
+    const el = panel.querySelector(".v3d-vinfo");
+    if (el) { const i = videoInfo(); el.textContent = `Duración: ${i.sec.toFixed(1)} s · ${i.frames} cuadros`; }
+  }
+
+  async function exportVideo() {
+    if (V.exporting) return;
+    if (!V.items.size) { alert("No hay pantallas para exportar."); return; }
+    const o = V.vopt, A = LED.AnimationEngine;
+    const [W0, H0] = o.res.split("x").map(Number);
+    const W = W0 - (W0 % 2), H = H0 - (H0 % 2), fps = o.fps;
+    const { sec, frames } = videoInfo();
+    if (frames > 2400 && !confirm(`El video tiene ${frames} cuadros (${sec.toFixed(0)} s) y puede tardar bastante. ¿Continuar?`)) return;
+
+    const bar = root.querySelector(".v3d-vprog"), bfill = bar.querySelector("i"), btxt = bar.querySelector("span");
+    const showProg = (pct, txt) => { bar.style.display = "block"; bfill.style.width = pct + "%"; btxt.textContent = txt; };
+    V.exporting = true; V.vidCancel = false;
+    showProg(0, "Preparando…");
+
+    // estado a restaurar
+    const prev = { status: A.status, time: A.currentTime, size: renderer.getSize(new THREE.Vector2()), pr: renderer.getPixelRatio(), cam: camera.position.clone(), aspect: camera.aspect };
+    const hidden = [];
+    const hide = (obj) => { if (obj) { hidden.push([obj, obj.visible]); obj.visible = false; } };
+    V.items.forEach((it) => hide(it.outline));
+    hide(transform); hide(V.axisGroup);
+    let output = null, ok = false;
+    try {
+      A.pause();
+      if (A.status === "stopped") A.status = "paused";   // fuerza a que el motor dibuje la animación en cada cuadro
+      showProg(0, "Cargando librería de video…");
+      const mb = V.mb || (V.mb = await import("https://cdn.jsdelivr.net/npm/mediabunny@1.62.1/dist/bundles/mediabunny.min.mjs"));
+      const bitrate = Math.round(Math.max(6e6, Math.min(80e6, W * H * fps * 0.15)));
+      let codec = "avc", ext = "mp4";
+      try { if (mb.canEncodeVideo && !(await mb.canEncodeVideo("avc", { width: W, height: H, bitrate }))) { codec = "vp9"; ext = "webm"; } } catch (e) { codec = "vp9"; ext = "webm"; }
+      if (codec === "vp9") {
+        try { if (mb.canEncodeVideo && !(await mb.canEncodeVideo("vp9", { width: W, height: H, bitrate }))) throw new Error("sin codec"); }
+        catch (e) { throw new Error("Este navegador no puede codificar video (probá Chrome o Edge actualizado, o bajá la resolución)."); }
+      }
+
+      // render a la resolución pedida
+      renderer.setPixelRatio(1);
+      renderer.setSize(W, H, false);
+      camera.aspect = W / H; camera.updateProjectionMatrix();
+      const vc = document.createElement("canvas"); vc.width = W; vc.height = H;
+      const vx = vc.getContext("2d", { alpha: false });
+
+      output = new mb.Output({
+        format: codec === "avc" ? new mb.Mp4OutputFormat({ fastStart: "in-memory" }) : new mb.WebMOutputFormat(),
+        target: new mb.BufferTarget()
+      });
+      const source = new mb.CanvasSource(vc, { codec, bitrate, keyFrameInterval: 2, latencyMode: "quality" });
+      output.addVideoTrack(source, { frameRate: fps });
+      await output.start();
+
+      const D = A.getLoopDuration();
+      const tgt = orbit.target.clone();
+      const off = prev.cam.clone().sub(tgt);
+      const Y = new THREE.Vector3(0, 1, 0);
+      for (let i = 0; i < frames; i++) {
+        if (V.vidCancel) break;
+        const t = i / fps;
+        A.currentTime = D > 0 ? t % D : 0;
+        const u = i / frames;
+        if (o.cam === "orbit") { camera.position.copy(tgt).add(off.clone().applyAxisAngle(Y, u * Math.PI * 2)); camera.lookAt(tgt); }
+        else if (o.cam === "sway") { camera.position.copy(tgt).add(off.clone().applyAxisAngle(Y, Math.sin(u * Math.PI * 2) * 0.5)); camera.lookAt(tgt); }
+        refreshTextures();
+        renderer.render(scene, camera);
+        vx.drawImage(glCanvas, 0, 0, W, H);            // copia inmediata: el buffer WebGL no se conserva
+        await source.add(t, 1 / fps);
+        if (i % 3 === 2 || i === frames - 1) { showProg(Math.round(((i + 1) / frames) * 100), `Cuadro ${i + 1} de ${frames}`); await new Promise((r) => setTimeout(r)); }
+      }
+      if (V.vidCancel) { await output.cancel(); output = null; }
+      else {
+        showProg(100, "Finalizando archivo…");
+        await output.finalize();
+        const buf = output.target.buffer;
+        if (!buf || !buf.byteLength) throw new Error("El video resultó vacío.");
+        ok = true;
+        V.lastVideo = { bytes: buf.byteLength, ext, codec, frames, W, H };
+        const blob = new Blob([buf], { type: ext === "mp4" ? "video/mp4" : "video/webm" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `vista3d_${W}x${H}_${fps}fps.${ext}`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      }
+    } catch (err) {
+      console.error("[Vista 3D · video]", err);
+      V.lastVideoError = String(err && err.message || err);
+      alert("No se pudo exportar el video: " + V.lastVideoError);
+    } finally {
+      hidden.forEach(([obj, v]) => { obj.visible = v; });
+      renderer.setPixelRatio(prev.pr);
+      resize();
+      camera.position.copy(prev.cam); orbit.update();
+      if (prev.status === "stopped") A.stop();
+      else { A.status = "paused"; A.currentTime = prev.time; A.lastRenderedFrame = -1; if (prev.status === "playing") A.play(); }
+      try { LED.UIController.syncAnimationPlaybackUI && LED.UIController.syncAnimationPlaybackUI(); } catch (e) { /* noop */ }
+      bar.style.display = "none";
+      V.exporting = false; V.dirty = true; V.needsDraw = true;
+    }
+    return ok;
+  }
+
   function exportGLB() {
     if (!window.THREE.GLTFExporter || !V.items.size) { alert("No hay pantallas para exportar (o falta GLTFExporter)."); return; }
     refreshTextures();
@@ -864,6 +998,7 @@
   function tick(ts) {
     if (!V.isOpen) return;
     V.raf = requestAnimationFrame(tick);
+    if (V.exporting) return;
     if (ts - (V.lastCheck || 0) > 150) { V.lastCheck = ts; syncWithEditor(); }
 
     // las texturas se actualizan como máximo a "fps" cuadros por segundo; la escena solo se redibuja si algo cambió
@@ -923,6 +1058,6 @@
   };
 
   // Utilidades para pruebas
-  window.V3D = { _sym: () => ({ partner: V.partnerId, cx: V.symCx }), centerOnAxis, updateAxis, axisX, _magnet: (id, axis) => { V.forceAxis = axis; const g = V.items.get(id).group; applyMagnet(g); V.forceAxis = null; return g.position.toArray(); }, alignSel, abutSel, boxOf, _endDrag: () => onGizmoEnd(), project: (id) => { const it = V.items.get(id); const v = it.group.position.clone().project(camera); const r = glCanvas.getBoundingClientRect(); return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height]; }, exportGLB, open, close, select, setTool, frameAll, setView, state: V, renderOnce: () => { if (!inited) init(); refreshTextures(); draw(true); } };
+  window.V3D = { exportVideo, videoOpts: V.vopt, _sym: () => ({ partner: V.partnerId, cx: V.symCx }), centerOnAxis, updateAxis, axisX, _magnet: (id, axis) => { V.forceAxis = axis; const g = V.items.get(id).group; applyMagnet(g); V.forceAxis = null; return g.position.toArray(); }, alignSel, abutSel, boxOf, _endDrag: () => onGizmoEnd(), project: (id) => { const it = V.items.get(id); const v = it.group.position.clone().project(camera); const r = glCanvas.getBoundingClientRect(); return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height]; }, exportGLB, open, close, select, setTool, frameAll, setView, state: V, renderOnce: () => { if (!inited) init(); refreshTextures(); draw(true); } };
   }
 })();
